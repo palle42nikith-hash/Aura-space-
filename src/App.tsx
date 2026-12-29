@@ -345,7 +345,12 @@ export default function App() {
     }
   };
 
-  const addCustomToBag = (payload: CustomDesignPayload, unitPrice: number, size: ShirtSize) => {
+  const addCustomToBag = (
+    payload: CustomDesignPayload,
+    unitPrice: number,
+    size: ShirtSize,
+    openCheckout = false
+  ) => {
     const cartId = `${payload.id}-${size}`;
     setCart((prev) => [
       ...prev,
@@ -366,8 +371,13 @@ export default function App() {
         customDesign: payload,
       },
     ]);
-    showToast(`Custom piece "${payload.name}" added to bag`);
-    setCartOpen(true);
+    if (openCheckout) {
+      setCartOpen(false);
+      setCheckoutOpen(true);
+    } else {
+      showToast(`Custom piece "${payload.name}" added to bag`);
+      setCartOpen(true);
+    }
   };
 
   const updateCartQty = (cartId: string, delta: number) => {
@@ -450,7 +460,15 @@ export default function App() {
         )}
 
         {currentPage === 'custom-lab' && (
-          <CustomLabPage onAddCustomToBag={addCustomToBag} onNavigate={navigate} />
+          <CustomLabPage
+            onAddCustomToBag={addCustomToBag}
+            onNavigate={navigate}
+            onEquipInCloset={(design) => {
+              setEquippedDesign(design);
+              navigate('closet');
+              showToast(`Equipped "${design.name}" in 3D Closet`);
+            }}
+          />
         )}
 
         {currentPage === 'story' && <StoryPage onNavigate={navigate} />}

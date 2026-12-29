@@ -1,17 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Eraser,
+  Lock,
   Move,
   RotateCw,
   ShoppingBag,
   Sparkles,
   Trash2,
   Type,
+  Unlock,
   Upload,
 } from 'lucide-react';
 import { PRICING_CONFIG, formatINR } from '../config/pricing';
 import { AI_PROMPT_PRESETS, PRODUCTS } from '../data/catalog';
 import { renderArtworkDataUrl } from '../lib/artworkRenderer';
+import { buildColorizedTeeBlank } from '../lib/customizerUtils';
+import { buildFeatheredPrintFromPhoto } from '../lib/garment3d';
 import {
   CustomDesignPayload,
   EquippedClosetDesign,
@@ -41,6 +45,7 @@ interface CanvasLayer {
   text?: string;
   textColor?: string;
   fontSize?: number;
+  locked?: boolean;
 }
 
 const STAGE_W = 460;
@@ -48,10 +53,10 @@ const STAGE_H = 540;
 const PX_PER_INCH = 18;
 
 const ZONE_BOUNDS: Record<PrintZone, { x: number; y: number; w: number; h: number; placement: 'front' | 'back' }> = {
-  'left-chest': { x: 248, y: 158, w: 84, h: 84, placement: 'front' },
-  'front-center': { x: 132, y: 148, w: 196, h: 244, placement: 'front' },
-  'oversized-back': { x: 112, y: 130, w: 236, h: 296, placement: 'back' },
-  sleeve: { x: 326, y: 162, w: 68, h: 170, placement: 'front' },
+  'left-chest': { x: 244, y: 150, w: 86, h: 86, placement: 'front' },
+  'front-center': { x: 132, y: 138, w: 196, h: 248, placement: 'front' },
+  'oversized-back': { x: 118, y: 122, w: 224, h: 288, placement: 'back' },
+  sleeve: { x: 344, y: 170, w: 66, h: 150, placement: 'front' },
 };
 
 const FIT_OPTIONS: Array<{ id: GarmentFit; label: string; gsm: 200 | 240 | 260; price: number }> = [
@@ -103,25 +108,28 @@ export function DesignLabPage({
     initialDesign ? `${initialDesign.name} Custom` : 'Custom Obsidian Edition'
   );
 
+  const [blankTeeUrl, setBlankTeeUrl] = useState<string>('');
   const [layers, setLayers] = useState<CanvasLayer[]>(() => {
-    const starter = PRODUCTS.find((p) => p.id === (initialDesign?.productId || 'ee-myt-01'))!;
-    const starterSrc =
-      initialDesign?.customDataUrl ||
-      renderArtworkDataUrl(starter.motif, starter.accentHex, starter.secondaryHex, starter.name, 560);
-    return [
-      {
-        id: 'layer-init',
-        type: 'image',
-        x: 0,
-        y: 0,
-        width: 170,
-        height: 196,
-        rotation: 0,
-        src: starterSrc,
-      },
-    ];
+    const starterSrc = initialDesign?.customDataUrl || '';
+    return starterSrc
+      ? [
+          {
+            id: 'layer-init',
+            type: 'image',
+            x: 0,
+            y: 0,
+            width: 176,
+            height: 210,
+            rotation: 0,
+            src: starterSrc,
+            locked: true,
+          },
+        ]
+      : [];
   });
-  const [selectedLayerId, setSelectedLayerId] = useState<string | null>('layer-init');
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(() =>
+    initialDesign?.customDataUrl ? 'layer-init' : null
+  );
 
   // Text stamp state
   const [textInput, setTextInput] = useState('AURA ARCHIVE');
@@ -147,6 +155,62 @@ export function DesignLabPage({
     origH: number;
     origRot: number;
   } | null>(null);
+
+  // Load photorealistic re-tinted blank heavyweight cotton tee photo for active colorway & side
+  const activeSide = ZONE_BOUNDS[zone].placement;
+  useEffect(() => {
+    let cancelled = false;
+    const isDarkBase = color !== 'bone';
+    const swatchHex = GARMENT_COLOR_HEX[color].clothHex;
+    buildColorizedTeeBlank(activeSide, color === 'obsidian' ? '#111113' : swatchHex, isDarkBase).then(
+      (url) => {
+        if (!cancelled) setBlankTeeUrl(url);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [color, activeSide]);
+
+  // Upgrade starter graphic to real extracted studio artwork from heroImage
+  useEffect(() => {
+    if (initialDesign?.customDataUrl) return;
+    let cancelled = false;
+    const starter = PRODUCTS.find((p) => p.id === (initialDesign?.productId || 'ee-myt-01')) || PRODUCTS[0];
+    const loadStarter = starter.heroImage
+      ? buildFeatheredPrintFromPhoto(
+          starter.heroImage,
+          starter.printPlacement,
+          Boolean(starter.isIsolatedGraphic)
+        )
+      : Promise.resolve(
+          renderArtworkDataUrl(starter.motif, starter.accentHex, starter.secondaryHex, starter.name, 640)
+        );
+    loadStarter.then((src) => {
+      if (cancelled) return;
+      setLayers((prev) =>
+        prev.length > 0
+          ? prev
+          : [
+              {
+                id: 'layer-init',
+                type: 'image',
+                x: 0,
+                y: 0,
+                width: 184,
+                height: 214,
+                rotation: 0,
+                src,
+                locked: true,
+              },
+            ]
+      );
+      setSelectedLayerId((prev) => prev ?? 'layer-init');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialDesign]);
 
   // Load daily AI credit balance from server
   useEffect(() => {
@@ -194,69 +258,31 @@ export function DesignLabPage({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const garment = GARMENT_COLOR_HEX[color];
     const isLight = color === 'bone';
 
     ctx.clearRect(0, 0, STAGE_W, STAGE_H);
 
-    // Subtle cosmic backdrop
-    const bgGrad = ctx.createRadialGradient(STAGE_W / 2, 220, 40, STAGE_W / 2, 270, 320);
-    bgGrad.addColorStop(0, '#18181D');
-    bgGrad.addColorStop(1, '#0C0C0E');
+    // Subtle luxury studio backdrop behind real blank tee photo
+    ctx.fillStyle = '#0A0A0A';
+    ctx.fillRect(0, 0, STAGE_W, STAGE_H);
+    const bgGrad = ctx.createRadialGradient(STAGE_W / 2, 230, 50, STAGE_W / 2, 270, 340);
+    bgGrad.addColorStop(0, 'rgba(212, 163, 89, 0.06)');
+    bgGrad.addColorStop(1, 'rgba(10, 10, 10, 0)');
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, STAGE_W, STAGE_H);
 
-    // Draw oversized tee garment silhouette
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(164, 52);
-    ctx.lineTo(230, 74);
-    ctx.lineTo(296, 52);
-    ctx.lineTo(368, 82);
-    ctx.lineTo(438, 206);
-    ctx.lineTo(372, 248);
-    ctx.lineTo(342, 198);
-    ctx.lineTo(342, 492);
-    ctx.lineTo(118, 492);
-    ctx.lineTo(118, 198);
-    ctx.lineTo(88, 248);
-    ctx.lineTo(22, 206);
-    ctx.lineTo(92, 82);
-    ctx.closePath();
-
-    ctx.shadowColor = 'rgba(0,0,0,0.68)';
-    ctx.shadowBlur = 32;
-    ctx.shadowOffsetY = 16;
-    ctx.fillStyle = garment.clothHex;
-    ctx.fill();
-    ctx.shadowColor = 'transparent';
-
-    // Subtle drapery highlight
-    const clothGrad = ctx.createLinearGradient(110, 0, 350, 0);
-    clothGrad.addColorStop(0, isLight ? 'rgba(0,0,0,0.12)' : 'rgba(0,0,0,0.3)');
-    clothGrad.addColorStop(0.32, 'rgba(255,255,255,0.06)');
-    clothGrad.addColorStop(0.7, 'rgba(0,0,0,0.03)');
-    clothGrad.addColorStop(1, isLight ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.32)');
-    ctx.fillStyle = clothGrad;
-    ctx.fill();
-
-    ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.18)' : 'rgba(255,255,255,0.12)';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    // Collar cutout
-    ctx.beginPath();
-    ctx.moveTo(164, 52);
-    ctx.quadraticCurveTo(230, activeBounds.placement === 'front' ? 116 : 82, 296, 52);
-    ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.22)' : 'rgba(255,255,255,0.15)';
-    ctx.lineWidth = 10;
-    ctx.stroke();
-    ctx.fillStyle = isLight ? '#C9C2B4' : '#08080A';
-    ctx.beginPath();
-    ctx.moveTo(168, 52);
-    ctx.quadraticCurveTo(230, activeBounds.placement === 'front' ? 104 : 74, 292, 52);
-    ctx.fill();
-    ctx.restore();
+    // Draw real photorealistic heavyweight cotton blank tee photo (no flat polygons)
+    if (blankTeeUrl) {
+      const teeImg = ensureImage(blankTeeUrl, drawStage);
+      if (teeImg) {
+        const iw = Math.max(1, teeImg.naturalWidth || teeImg.width);
+        const ih = Math.max(1, teeImg.naturalHeight || teeImg.height);
+        const scale = Math.min(STAGE_W / iw, STAGE_H / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(teeImg, (STAGE_W - dw) / 2, (STAGE_H - dh) / 2, dw, dh);
+      }
+    }
 
     // Dashed Safe Print Boundary Lock
     const b = activeBounds;
@@ -288,7 +314,12 @@ export function DesignLabPage({
       if (layer.type === 'image' && layer.src) {
         const img = ensureImage(layer.src, drawStage);
         if (img) {
+          // Realistic fabric ink blending: multiply on bone/light tees, screen on dark tees
+          ctx.globalCompositeOperation = isLight ? 'multiply' : 'screen';
+          ctx.globalAlpha = isLight ? 0.94 : 0.96;
           ctx.drawImage(img, -layer.width / 2, -layer.height / 2, layer.width, layer.height);
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = 1;
         }
       } else if (layer.type === 'text' && layer.text) {
         ctx.fillStyle = layer.textColor || '#F4F1EA';
@@ -318,31 +349,35 @@ export function DesignLabPage({
       ctx.translate(cx, cy);
       ctx.rotate((activeLayer.rotation * Math.PI) / 180);
 
-      ctx.strokeStyle = '#06B6D4';
+      ctx.strokeStyle = activeLayer.locked ? '#D4A359' : '#06B6D4';
       ctx.lineWidth = 1.5;
+      if (activeLayer.locked) ctx.setLineDash([5, 4]);
       ctx.strokeRect(
         -activeLayer.width / 2,
         -activeLayer.height / 2,
         activeLayer.width,
         activeLayer.height
       );
+      if (activeLayer.locked) ctx.setLineDash([]);
 
-      // Resize handle (bottom-right)
-      ctx.fillStyle = '#06B6D4';
-      ctx.fillRect(activeLayer.width / 2 - 6, activeLayer.height / 2 - 6, 12, 12);
+      if (!activeLayer.locked) {
+        // Resize handle (bottom-right)
+        ctx.fillStyle = '#06B6D4';
+        ctx.fillRect(activeLayer.width / 2 - 6, activeLayer.height / 2 - 6, 12, 12);
 
-      // Rotate handle (top-center)
-      ctx.beginPath();
-      ctx.moveTo(0, -activeLayer.height / 2);
-      ctx.lineTo(0, -activeLayer.height / 2 - 20);
-      ctx.stroke();
-      ctx.fillStyle = '#D4A359';
-      ctx.beginPath();
-      ctx.arc(0, -activeLayer.height / 2 - 20, 6, 0, Math.PI * 2);
-      ctx.fill();
+        // Rotate handle (top-center)
+        ctx.beginPath();
+        ctx.moveTo(0, -activeLayer.height / 2);
+        ctx.lineTo(0, -activeLayer.height / 2 - 20);
+        ctx.stroke();
+        ctx.fillStyle = '#D4A359';
+        ctx.beginPath();
+        ctx.arc(0, -activeLayer.height / 2 - 20, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
-  }, [activeBounds, activeLayer, color, ensureImage, layers, watermarkedPreview, zoneMeta.label]);
+  }, [activeBounds, activeLayer, blankTeeUrl, color, ensureImage, layers, watermarkedPreview, zoneMeta.label]);
 
   useEffect(() => {
     drawStage();
@@ -358,7 +393,7 @@ export function DesignLabPage({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!activeLayer) return;
+    if (!activeLayer || activeLayer.locked) return;
     const pt = getCanvasPoint(e);
     const b = activeBounds;
     const cx = b.x + b.w / 2 + activeLayer.x * (b.w / 2);
@@ -469,7 +504,7 @@ export function DesignLabPage({
       const id = `upload_${Date.now()}`;
       setLayers((prev) => [
         ...prev,
-        { id, type: 'image', x: 0, y: 0, width: 165, height: 165, rotation: 0, src },
+        { id, type: 'image', x: 0, y: 0, width: 165, height: 165, rotation: 0, src, locked: true },
       ]);
       setSelectedLayerId(id);
       setWatermarkedPreview(false);
@@ -477,23 +512,34 @@ export function DesignLabPage({
     reader.readAsDataURL(file);
   };
 
-  // Add curated sticker stamp
+  // Add curated real studio graphic stamp extracted from heroImage
   const addStamp = (product: typeof PRODUCTS[number]) => {
-    const src = renderArtworkDataUrl(
-      product.motif,
-      product.accentHex,
-      product.secondaryHex,
-      product.name,
-      640
-    );
-    const id = `stamp_${Date.now()}`;
-    setLayers((prev) => [
-      ...prev,
-      { id, type: 'image', x: 0, y: 0, width: 170, height: 196, rotation: 0, src },
-    ]);
-    setSelectedLayerId(id);
-    setWatermarkedPreview(false);
-    setDesignTitle(`${product.name.split(' — ')[0]} Custom`);
+    const load = product.heroImage
+      ? buildFeatheredPrintFromPhoto(
+          product.heroImage,
+          product.printPlacement,
+          Boolean(product.isIsolatedGraphic)
+        )
+      : Promise.resolve(
+          renderArtworkDataUrl(
+            product.motif,
+            product.accentHex,
+            product.secondaryHex,
+            product.name,
+            640
+          )
+        );
+
+    load.then((src) => {
+      const id = `stamp_${Date.now()}`;
+      setLayers((prev) => [
+        ...prev,
+        { id, type: 'image', x: 0, y: 0, width: 184, height: 214, rotation: 0, src, locked: true },
+      ]);
+      setSelectedLayerId(id);
+      setWatermarkedPreview(false);
+      setDesignTitle(`${product.name.split(' — ')[0]} Custom`);
+    });
   };
 
   // Add custom typography text layer
@@ -588,6 +634,7 @@ export function DesignLabPage({
           height: 185,
           rotation: 0,
           src: data.imageDataUrl,
+          locked: true,
         },
       ]);
       setSelectedLayerId(id);
@@ -898,11 +945,31 @@ export function DesignLabPage({
                       activeLayer &&
                       setLayers((prev) =>
                         prev.map((l) =>
-                          l.id === activeLayer.id ? { ...l, rotation: (l.rotation + 15) % 360 } : l
+                          l.id === activeLayer.id ? { ...l, locked: !l.locked } : l
                         )
                       )
                     }
                     disabled={!activeLayer}
+                    className={`inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-[11px] font-medium disabled:opacity-40 cursor-pointer ${
+                      activeLayer?.locked
+                        ? 'border-[#D4A359]/60 bg-[#D4A359]/15 text-[#D4A359]'
+                        : 'border-white/14 text-[#F4F1EA] hover:border-[#D4A359]'
+                    }`}
+                  >
+                    {activeLayer?.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                    {activeLayer?.locked ? 'Locked' : 'Lock'}
+                  </button>
+                  <button
+                    onClick={() =>
+                      activeLayer &&
+                      !activeLayer.locked &&
+                      setLayers((prev) =>
+                        prev.map((l) =>
+                          l.id === activeLayer.id ? { ...l, rotation: (l.rotation + 15) % 360 } : l
+                        )
+                      )
+                    }
+                    disabled={!activeLayer || activeLayer.locked}
                     className="inline-flex items-center gap-1 rounded border border-white/14 px-2.5 py-1.5 text-[11px] text-[#F4F1EA] hover:border-[#D4A359] disabled:opacity-40 cursor-pointer"
                   >
                     <RotateCw className="h-3 w-3" />

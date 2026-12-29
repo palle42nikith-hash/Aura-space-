@@ -36,6 +36,7 @@ import {
 } from '../lib/pngChecker';
 import {
   CustomDesignPayload,
+  EquippedClosetDesign,
   GarmentColor,
   PrintZone,
   PrintZoneBounds,
@@ -43,10 +44,17 @@ import {
   ShirtSize,
 } from '../types';
 import { ProtectedMockup, flattenLowResMockup } from './ProtectedMockup';
+import { TwoModeCustomizer } from './TwoModeCustomizer';
 
 interface CustomLabPageProps {
-  onAddCustomToBag: (payload: CustomDesignPayload, unitPrice: number, size: ShirtSize) => void;
+  onAddCustomToBag: (
+    payload: CustomDesignPayload,
+    unitPrice: number,
+    size: ShirtSize,
+    openCheckout?: boolean
+  ) => void;
   onNavigate: (page: RoutePage) => void;
+  onEquipInCloset?: (design: EquippedClosetDesign) => void;
 }
 
 type LabGarmentColor = 'obsidian' | 'bone' | 'charcoal';
@@ -591,7 +599,7 @@ function Inline3DPreview({ color, side, artworkUrl, placementKey, bounds }: Inli
 
 // ─── Main Standalone Custom Design Lab Page (/custom-lab) ───
 
-export function CustomLabPage({ onAddCustomToBag, onNavigate }: CustomLabPageProps) {
+export function CustomLabPage({ onAddCustomToBag, onNavigate, onEquipInCloset }: CustomLabPageProps) {
   const studioRef = useRef<HTMLElement | null>(null);
   const guideRef = useRef<HTMLElement | null>(null);
   const uploaderRef = useRef<HTMLDivElement | null>(null);
@@ -888,6 +896,12 @@ export function CustomLabPage({ onAddCustomToBag, onNavigate }: CustomLabPagePro
         </div>
       </section>
 
+      {/* ─── ADD-ON: TWO-MODE T-SHIRT CUSTOMIZER (SIMPLE & PRO) + CELEBRATION MODAL ─── */}
+      <TwoModeCustomizer
+        onAddCustomToBag={onAddCustomToBag}
+        onEquipInCloset={onEquipInCloset}
+      />
+
       {/* ─── SECTION 2: INTERACTIVE DESIGN STUDIO & PRINT-READY CHECKER ─── */}
       <section
         id="custom-studio"
@@ -988,6 +1002,7 @@ export function CustomLabPage({ onAddCustomToBag, onNavigate }: CustomLabPagePro
                             className="h-full w-full object-contain pointer-events-none drop-shadow-[0_2px_10px_rgba(0,0,0,0.35)]"
                             style={{
                               opacity: printMethod === 'dtg' ? 0.91 : 0.97,
+                              mixBlendMode: garmentColor === 'bone' ? 'multiply' : 'normal',
                             }}
                           />
                         ) : (

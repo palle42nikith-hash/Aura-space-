@@ -463,7 +463,126 @@ app.get('/api/design-lab/credits', (req: Request, res: Response) => {
   res.json(getCreditsRemaining(sessionId));
 });
 
-// AI Image Generation endpoint
+async function generateWithPollinations(prompt: string): Promise<
+  | { ok: true; imageDataUrl: string; provider: 'pollinations' }
+  | { ok: false; retryAfterSec?: number; reason: string }
+> {
+  const seed = Math.floor(Math.random() * 999999);
+  const clipped = prompt.slice(0, 880);
+  const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+    clipped
+  )}?width=1024&height=1024&nologo=true&seed=${seed}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 32000);
+  try {
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'aura-space-studio/1.0' },
+    });
+    const contentType = resp.headers.get('content-type') || '';
+    if (resp.ok && contentType.startsWith('image/')) {
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length > 2048) {
+        return {
+          ok: true,
+          imageDataUrl: `data:${contentType.split(';')[0]};base64,${buf.toString('base64')}`,
+          provider: 'pollinations',
+        };
+      }
+    }
+    if (resp.status === 402 || resp.status === 429) {
+      const text = await resp.text().catch(() => '');
+      const m = text.match(/Retry after (\d+)s/i);
+      return {
+        ok: false,
+        retryAfterSec: m ? Number(m[1]) : 35,
+        reason: 'Pollinations free cooldown active.',
+      };
+    }
+    return { ok: false, reason: `Pollinations returned HTTP ${resp.status}.` };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : 'Pollinations request failed.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function generateWithAiHorde(prompt: string): Promise<
+  | { ok: true; imageDataUrl: string; provider: 'ai-horde' }
+  | { ok: false; reason: string }
+> {
+  const headers = {
+    'Content-Type': 'application/json',
+    apikey: '0000000000',
+    'Client-Agent': 'aura-space-studio:1.0:free',
+  };
+  try {
+    const submitResp = await fetch('https://aihorde.net/api/v2/generate/async', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: `${prompt.slice(0, 720)} ### blurry, low quality, text border, rectangular frame, watermark, cluttered background, cropped`,
+        params: {
+          sampler_name: 'k_euler',
+          cfg_scale: 7.5,
+          height: 512,
+          width: 512,
+          steps: 20,
+          n: 1,
+        },
+        nsfw: false,
+        censor_nsfw: true,
+        trusted_workers: false,
+        slow_workers: true,
+      }),
+    });
+    if (!submitResp.ok) {
+      return { ok: false, reason: `AI Horde submit returned HTTP ${submitResp.status}.` };
+    }
+    const submitData = (await submitResp.json()) as { id?: string };
+    const jobId = submitData?.id;
+    if (!jobId) {
+      return { ok: false, reason: 'AI Horde did not return a job ID.' };
+    }
+
+    // Poll up to ~28s for community worker completion
+    for (let attempt = 0; attempt < 9; attempt++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const statusResp = await fetch(
+        `https://aihorde.net/api/v2/generate/status/${encodeURIComponent(jobId)}`,
+        { headers: { 'Client-Agent': 'aura-space-studio:1.0:free' } }
+      );
+      if (!statusResp.ok) continue;
+      const statusData = (await statusResp.json()) as {
+        done?: boolean;
+        faulted?: boolean;
+        generations?: Array<{ img?: string }>;
+      };
+      if (statusData?.faulted) {
+        return { ok: false, reason: 'AI Horde worker faulted.' };
+      }
+      if (statusData?.done && statusData.generations?.[0]?.img) {
+        const imgUrl = statusData.generations[0].img;
+        const imgResp = await fetch(imgUrl);
+        if (!imgResp.ok) {
+          return { ok: false, reason: 'Failed to download generated image.' };
+        }
+        const mime = (imgResp.headers.get('content-type') || 'image/webp').split(';')[0];
+        const buf = Buffer.from(await imgResp.arrayBuffer());
+        return {
+          ok: true,
+          imageDataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+          provider: 'ai-horde',
+        };
+      }
+    }
+    return { ok: false, reason: 'Free community queue is taking longer than usual. Please retry.' };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : 'AI Horde request failed.' };
+  }
+}
+
+// AI Image Generation endpoint (Gemini if billing-enabled key is present -> Free Pollinations.ai -> Free AI Horde backup)
 app.post('/api/design-lab/generate', async (req: Request, res: Response) => {
   try {
     const sessionId = String(req.headers['x-session-id'] || req.body?.sessionId || 'guest');
@@ -483,68 +602,131 @@ app.post('/api/design-lab/generate', async (req: Request, res: Response) => {
       return;
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      res.status(503).json({
-        error:
-          'GEMINI_API_KEY is not configured in server secrets yet. Select a built-in curated graphic stamp or configure your key in Settings → Secrets.',
-        credits: creditInfo,
-      });
-      return;
-    }
-
     const { filtered, replacedCount } = sanitizePrompt(rawPrompt);
-    const enhancedPrompt = `${filtered}${ULTRA_ENHANCE_SUFFIX}`;
+    const enhancedPrompt = req.body?.rawPrompt === true ? filtered : `${filtered}${ULTRA_ENHANCE_SUFFIX}`;
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+    // 1. Try Gemini image generation first if a valid API key is attached
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const interaction = await ai.interactions.create({
+          model: 'gemini-3.1-flash-lite-image',
+          input: enhancedPrompt,
+          response_format: {
+            type: 'image',
+            aspect_ratio: '1:1',
+          },
+          store: false,
+        });
+        const img = interaction.output_image;
+        if (img?.data) {
+          consumeCredit(sessionId);
+          const updatedCredits = getCreditsRemaining(sessionId);
+          const mimeType = img.mime_type || 'image/png';
+          res.json({
+            imageDataUrl: `data:${mimeType};base64,${img.data}`,
+            filteredPrompt: filtered,
+            enhancedPrompt,
+            provider: 'gemini',
+            copyrightFilterApplied: replacedCount > 0,
+            credits: updatedCredits,
+          });
+          return;
+        }
+      } catch (gemErr: unknown) {
+        const msg = gemErr instanceof Error ? gemErr.message : '';
+        console.warn('Gemini image generation unavailable, switching to free backend generator:', msg.slice(0, 140));
+      }
+    }
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-3.1-flash-lite-image',
-      input: enhancedPrompt,
-      response_format: {
-        type: 'image',
-        aspect_ratio: '1:1',
-      },
-      store: false,
-    });
-
-    const img = interaction.output_image;
-    if (!img?.data) {
-      res.status(502).json({
-        error: `Image generation returned no visual output (status: ${interaction.status ?? 'unknown'}).`,
+    // 2. Primary FREE backend generator (Pollinations.ai — no API key required)
+    const pollResult = await generateWithPollinations(enhancedPrompt);
+    if (pollResult.ok) {
+      consumeCredit(sessionId);
+      const updatedCredits = getCreditsRemaining(sessionId);
+      res.json({
+        imageDataUrl: pollResult.imageDataUrl,
+        filteredPrompt: filtered,
+        enhancedPrompt,
+        provider: pollResult.provider,
+        copyrightFilterApplied: replacedCount > 0,
+        credits: updatedCredits,
       });
       return;
     }
 
-    consumeCredit(sessionId);
-    const updatedCredits = getCreditsRemaining(sessionId);
-    const mimeType = img.mime_type || 'image/png';
+    // 3. Secondary FREE backend generator (AI Horde community network — anonymous key)
+    const hordeResult = await generateWithAiHorde(enhancedPrompt);
+    if (hordeResult.ok) {
+      consumeCredit(sessionId);
+      const updatedCredits = getCreditsRemaining(sessionId);
+      res.json({
+        imageDataUrl: hordeResult.imageDataUrl,
+        filteredPrompt: filtered,
+        enhancedPrompt,
+        provider: hordeResult.provider,
+        copyrightFilterApplied: replacedCount > 0,
+        credits: updatedCredits,
+      });
+      return;
+    }
 
-    res.json({
-      imageDataUrl: `data:${mimeType};base64,${img.data}`,
-      filteredPrompt: filtered,
-      enhancedPrompt,
-      copyrightFilterApplied: replacedCount > 0,
-      credits: updatedCredits,
+    const waitHint = pollResult.retryAfterSec
+      ? ` Please wait ~${pollResult.retryAfterSec}s and click Generate again.`
+      : ' Please try again in a moment.';
+    res.status(429).json({
+      error: `Free image generator is cooling down right now.${waitHint}`,
+      credits: creditInfo,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unexpected generation error.';
-    if (/PERMISSION_DENIED|API_KEY_INVALID|403/i.test(message)) {
-      res.status(403).json({
-        error: 'The configured API key was rejected or lacks access. Please verify it in Settings → Secrets.',
-      });
-      return;
-    }
-    if (/RESOURCE_EXHAUSTED|429/i.test(message)) {
-      res.status(429).json({
-        error: 'Image generation quota exceeded for this key tier. Upgrade to a billing-enabled API key in Settings → Secrets.',
-      });
-      return;
-    }
     res.status(500).json({ error: message });
+  }
+});
+
+// Optional Server-Side Tripo H3.5 3D Model API Hook (requires TRIPO_API_KEY secret)
+app.get('/api/tripo/status', (_req: Request, res: Response) => {
+  res.json({ configured: Boolean(process.env.TRIPO_API_KEY?.trim()) });
+});
+
+app.post('/api/tripo/generate', async (req: Request, res: Response) => {
+  const apiKey = process.env.TRIPO_API_KEY?.trim();
+  if (!apiKey) {
+    res.status(503).json({
+      error:
+        'TRIPO_API_KEY is not configured. Export a .glb from Tripo Studio (free tier) and click Import .GLB in the 3D viewer.',
+    });
+    return;
+  }
+
+  const prompt = String(req.body?.prompt || '').trim();
+  if (prompt.length < 3 || prompt.length > 500) {
+    res.status(400).json({ error: 'Provide a prompt between 3 and 500 characters.' });
+    return;
+  }
+
+  try {
+    const resp = await fetch('https://api.tripo3d.ai/v3/generation/text-to-model', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ model: 'v3.5-20261108', prompt }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      res.status(resp.status).json({ error: data?.message || 'Tripo H3.5 request failed.' });
+      return;
+    }
+    res.json(data);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Could not reach Tripo H3.5 API.';
+    res.status(502).json({ error: message });
   }
 });
 

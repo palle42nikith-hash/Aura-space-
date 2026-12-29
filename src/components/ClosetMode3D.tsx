@@ -11,6 +11,7 @@ import {
   Sparkles,
   Sun,
   Truck,
+  Upload,
   Volume2,
   VolumeX,
   X,
@@ -28,6 +29,7 @@ import {
   isSoftwareWebGL,
   resolveClothHex,
 } from '../lib/garment3d';
+import { disposeObject3D, parseGlbFileToShowroomGroup } from '../lib/glbLoader';
 import {
   ArtworkLayout,
   CameraPreset,
@@ -181,6 +183,10 @@ export function ClosetMode3D({
   const [pincode, setPincode] = useState('');
   const [deliveryResult, setDeliveryResult] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [importedGlbName, setImportedGlbName] = useState<string | null>(null);
+  const [glbBusy, setGlbBusy] = useState(false);
+  const [glbError, setGlbError] = useState<string | null>(null);
+  const glbInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeProduct = useMemo(
     () => PRODUCTS.find((p) => p.id === equippedDesign.productId) || null,
@@ -214,6 +220,8 @@ export function ClosetMode3D({
     applyEquippedTexture: (design: EquippedClosetDesign) => void;
     applyLighting: (preset: LightingPreset) => void;
     rotateShirtTo: (preset: CameraPreset) => void;
+    setImportedGlb: (group: THREE.Group | null) => void;
+    getMaxAnisotropy: () => number;
   } | null>(null);
 
   useEffect(() => {
@@ -465,6 +473,7 @@ export function ClosetMode3D({
       torsoSegV: 48,
     });
     teePivot.add(garmentRig.group);
+    let activeGlbGroup: THREE.Group | null = null;
     scene.add(teePivot);
 
     // Dynamic real-time Studio-to-3D artwork & colorway sync
@@ -557,10 +566,34 @@ export function ClosetMode3D({
       setCameraPreset(preset);
     };
 
+    const setImportedGlb = (nextGroup: THREE.Group | null) => {
+      if (activeGlbGroup) {
+        teePivot.remove(activeGlbGroup);
+        disposeObject3D(activeGlbGroup);
+        activeGlbGroup = null;
+      }
+      if (nextGroup) {
+        activeGlbGroup = nextGroup;
+        teePivot.add(nextGroup);
+        garmentRig.group.visible = false;
+        targetRotY = 0;
+        teePivot.rotation.y = 0;
+        manualTargetActive = false;
+      } else {
+        garmentRig.group.visible = true;
+      }
+    };
+
     applyEquippedTexture(activeDesignRef.current);
     applyLighting(lightingRef.current);
 
-    sceneApiRef.current = { applyEquippedTexture, applyLighting, rotateShirtTo };
+    sceneApiRef.current = {
+      applyEquippedTexture,
+      applyLighting,
+      rotateShirtTo,
+      setImportedGlb,
+      getMaxAnisotropy: () => maxAniso,
+    };
 
     // Drag horizontally to spin ONLY the central t-shirt — camera remains 100% fixed
     const raycaster = new THREE.Raycaster();
@@ -702,6 +735,11 @@ export function ClosetMode3D({
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       renderer.domElement.removeEventListener('pointercancel', handlePointerUp);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      if (activeGlbGroup) {
+        teePivot.remove(activeGlbGroup);
+        disposeObject3D(activeGlbGroup);
+        activeGlbGroup = null;
+      }
       garmentRig.dispose();
       marbleTex.dispose();
       concreteTex.dispose();
@@ -772,24 +810,81 @@ export function ClosetMode3D({
           </div>
         )}
 
-        {/* Top-Left Minimal Mode Toggle: 3D Drape vs Studio Photo */}
-        <div className="absolute top-4 lg:top-5 left-4 z-20 flex items-center gap-1 rounded-md border border-white/14 bg-[#0D0D0F]/92 p-0.5">
-          <button
-            onClick={() => setViewMode('3d')}
-            className={`rounded px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
-              viewMode === '3d' ? 'bg-[#F4F1EA] text-[#0A0A0A]' : 'text-[#9CA3AF] hover:text-[#F4F1EA]'
-            }`}
-          >
-            3D Drape
-          </button>
-          <button
-            onClick={() => setViewMode('photo')}
-            className={`rounded px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
-              viewMode === 'photo' ? 'bg-[#F4F1EA] text-[#0A0A0A]' : 'text-[#9CA3AF] hover:text-[#F4F1EA]'
-            }`}
-          >
-            Studio Photo
-          </button>
+        {/* Top-Left Minimal Mode Toggle: 3D Drape vs Studio Photo + Tripo H3.5 .GLB Importer */}
+        <div className="absolute top-4 lg:top-5 left-4 z-20 flex flex-col items-start gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex items-center gap-1 rounded-md border border-white/14 bg-[#0D0D0F]/92 p-0.5">
+              <button
+                onClick={() => setViewMode('3d')}
+                className={`rounded px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                  viewMode === '3d' ? 'bg-[#F4F1EA] text-[#0A0A0A]' : 'text-[#9CA3AF] hover:text-[#F4F1EA]'
+                }`}
+              >
+                3D Drape
+              </button>
+              <button
+                onClick={() => setViewMode('photo')}
+                className={`rounded px-3 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                  viewMode === 'photo' ? 'bg-[#F4F1EA] text-[#0A0A0A]' : 'text-[#9CA3AF] hover:text-[#F4F1EA]'
+                }`}
+              >
+                Studio Photo
+              </button>
+            </div>
+
+            <input
+              ref={glbInputRef}
+              type="file"
+              accept=".glb,.gltf"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file || !sceneApiRef.current) return;
+                setGlbError(null);
+                setGlbBusy(true);
+                parseGlbFileToShowroomGroup(file, sceneApiRef.current.getMaxAnisotropy(), 1.5)
+                  .then(({ group }) => {
+                    sceneApiRef.current?.setImportedGlb(group);
+                    setImportedGlbName(file.name.replace(/\.(glb|gltf)$/i, '').slice(0, 22));
+                    setViewMode('3d');
+                  })
+                  .catch((err: unknown) => {
+                    setGlbError(err instanceof Error ? err.message : 'Failed to load .glb model.');
+                  })
+                  .finally(() => setGlbBusy(false));
+              }}
+            />
+            <button
+              type="button"
+              disabled={glbBusy}
+              onClick={() => glbInputRef.current?.click()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#D4A359]/45 bg-[#0D0D0F]/92 px-2.5 text-[11px] font-medium text-[#D4A359] hover:border-[#D4A359] hover:text-[#F4F1EA] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            >
+              <Upload className="h-3 w-3" />
+              {glbBusy ? 'Loading...' : importedGlbName ? 'Replace .GLB' : 'Import .GLB'}
+            </button>
+            {importedGlbName && (
+              <button
+                type="button"
+                onClick={() => {
+                  sceneApiRef.current?.setImportedGlb(null);
+                  setImportedGlbName(null);
+                  setGlbError(null);
+                }}
+                aria-label="Clear imported 3D model"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-white/14 bg-[#0D0D0F]/92 px-2 text-[11px] text-[#D4D4D8] hover:border-red-400 hover:text-red-300 cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+                {importedGlbName}
+              </button>
+            )}
+          </div>
+          {glbError && (
+            <p className="max-w-xs rounded-md border border-amber-400/40 bg-[#0D0D0F]/95 px-2.5 py-1.5 text-[10px] text-amber-200">
+              {glbError}
+            </p>
+          )}
         </div>
 
         {/* Top-Right Compact Lighting & Sound Utilities */}
